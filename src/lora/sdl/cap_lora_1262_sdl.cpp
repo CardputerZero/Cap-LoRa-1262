@@ -3,18 +3,17 @@
 
 #include "lora/cap_lora_1262.hpp"
 
+#include <chrono>
 #include <cstdio>
+#include <thread>
 
 namespace cap_lora {
 namespace {
 
-LoraDutyCycle::Airtime simulated_airtime(std::size_t payload_size, int bandwidth_hz)
+LoraDutyCycle::Airtime simulated_airtime(std::size_t payload_size, const RadioRegion& region)
 {
-    // SF12, explicit header, CRC and low-data-rate optimization at both widths.
-    const auto coded_blocks = (8 * payload_size + 35) / 40;
-    const auto quarter_symbols = 4 * (PREAMBLE_SYMBOLS + 8 + coded_blocks * CODING_RATE) + 17;
-    const auto scale = 1000000LL * (1 << SPREADING_FACTOR);
-    return LoraDutyCycle::Airtime{(quarter_symbols * scale + 4 * bandwidth_hz - 1) / (4 * bandwidth_hz)};
+    return LoraDutyCycle::Airtime{lora_airtime_us(payload_size, region.spreading_factor(), region.bandwidth_hz,
+                                                  CODING_RATE, PREAMBLE_SYMBOLS)};
 }
 
 }  // namespace
@@ -38,6 +37,7 @@ bool CapLoRa1262::initialize(RadioSettings settings)
     last_snr_ = 7.0f;
     rx_count_ = 0;
     tx_count_ = 0;
+    has_tx_end_ = false;
     return true;
 }
 
@@ -71,10 +71,22 @@ pw::Result<bool> CapLoRa1262::msg_send(const std::string& payload)
     if (!initialized_) return pw::Status::Unavailable();
     if (tx_in_progress_) return pw::Status::FailedPrecondition();
     const auto& region = *radio_settings_.preset();
-    if (!duty_cycle_.reserve(LoraDutyCycle::Clock::now(), simulated_airtime(payload.size(), region.bandwidth_hz),
-                             region.duty_permille)) {
+    const auto airtime = simulated_airtime(payload.size(), region);
+    if (!airtime_allowed(region, airtime.count())) return pw::Status::OutOfRange();
+    // The simulation has no channel to sense, but it keeps the same pause and
+    // duty accounting as the device so region rules can be exercised on SDL.
+    if (has_tx_end_) {
+        const auto since = std::chrono::duration_cast<std::chrono::microseconds>(LoraDutyCycle::Clock::now() - last_tx_end_);
+        const auto wait  = pause_remaining_us(region, since.count());
+        if (wait > 0) std::this_thread::sleep_for(std::chrono::microseconds{wait});
+    }
+    const auto now = LoraDutyCycle::Clock::now();
+    if (!duty_cycle_.reserve(now, airtime, region.duty_permille)) {
         return pw::Status::ResourceExhausted();
     }
+    // The simulated frame completes immediately, so the pause starts now.
+    last_tx_end_ = now;
+    has_tx_end_ = true;
     tx_mode_ = false;
     has_sent_message_ = true;
     last_tx_ = payload;
@@ -131,6 +143,7 @@ void CapLoRa1262::get_info(LoraInfo* info, bool drain_events) const
         info->frequency_mhz    = region.frequency_mhz();
         info->bandwidth_khz    = region.bandwidth_khz();
         info->output_power_dbm = static_cast<int8_t>(region.tx_power_dbm());
+        info->spreading_factor = static_cast<uint8_t>(region.spreading_factor());
     }
     info->tx_mode = tx_mode_ ? 1 : 0;
     info->tx_in_progress = tx_in_progress_ ? 1 : 0;

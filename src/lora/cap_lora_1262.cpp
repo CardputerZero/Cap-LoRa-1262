@@ -3,10 +3,12 @@
 #include "cap_lora_1262.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <fcntl.h>
+#include <thread>
 #include <unistd.h>
 
 #include "pw_digital_io/polarity.h"
@@ -229,6 +231,8 @@ bool cap_lora::CapLoRa1262::service_radio()
                          ((irq_flags & RADIOLIB_SX126X_IRQ_TX_DONE) != 0);
     if (tx_in_progress_ && tx_done) {
         const int16_t result = sx1262_->finishTransmit();
+        last_tx_end_ = LoraDutyCycle::Clock::now();
+        has_tx_end_ = true;
         tx_in_progress_ = false;
         tx_mode_ = false;
         tx_pending_ = result == RADIOLIB_ERR_NONE;
@@ -265,7 +269,8 @@ bool cap_lora::CapLoRa1262::initialize(RadioSettings settings)
         shutdown();
         return false;
     }
-    if (sx1262_->begin(region->frequency_mhz(), region->bandwidth_khz(), SPREADING_FACTOR, CODING_RATE, SYNC_WORD,
+    if (sx1262_->begin(region->frequency_mhz(), region->bandwidth_khz(),
+                       static_cast<uint8_t>(region->spreading_factor()), CODING_RATE, SYNC_WORD,
                        static_cast<int8_t>(region->tx_power_dbm()), PREAMBLE_SYMBOLS, TCXO_VOLTAGE,
                        false) != RADIOLIB_ERR_NONE) {
         shutdown();
@@ -288,6 +293,7 @@ bool cap_lora::CapLoRa1262::initialize(RadioSettings settings)
     last_tx_.clear();
     rx_count_ = 0;
     tx_count_ = 0;
+    has_tx_end_ = false;
     received_flag_.store(false, std::memory_order_release);
     transmitted_flag_.store(false, std::memory_order_release);
     if (!set_rx_mode()) {
@@ -330,12 +336,8 @@ pw::Result<bool> cap_lora::CapLoRa1262::msg_send(const std::string& payload)
     if (payload.empty() || payload.size() > kMaxTextPayload) return pw::Status::InvalidArgument();
     if (!initialized_) return pw::Status::Unavailable();
     if (!sx1262_ || tx_in_progress_) return pw::Status::FailedPrecondition();
-    const auto duty_permille = radio_settings_.preset()->duty_permille;
-    if (duty_permille < 1000 &&
-        !duty_cycle_.reserve(LoraDutyCycle::Clock::now(), LoraDutyCycle::Airtime{sx1262_->getTimeOnAir(payload.size())},
-                             duty_permille)) {
-        return pw::Status::ResourceExhausted();
-    }
+    const auto prepared = prepare_regulated_tx(payload.size());
+    if (!prepared.ok()) return prepared;
     if (sx1262_->standby() != RADIOLIB_ERR_NONE) return pw::Status::Internal();
     received_flag_.store(false, std::memory_order_release);
     transmitted_flag_.store(false, std::memory_order_release);
@@ -349,6 +351,45 @@ pw::Result<bool> cap_lora::CapLoRa1262::msg_send(const std::string& payload)
     last_tx_ = payload;
     tx_pending_ = false;
     return true;
+}
+
+// Applies the region's transmit rules in the order the regulation sees them:
+// frame length, pause after the previous frame, carrier sense, then hourly
+// duty. Duty is charged last so a busy channel does not consume budget.
+pw::Status cap_lora::CapLoRa1262::prepare_regulated_tx(std::size_t payload_size)
+{
+    const auto& region = *radio_settings_.preset();
+    const LoraDutyCycle::Airtime airtime{sx1262_->getTimeOnAir(payload_size)};
+    if (!airtime_allowed(region, airtime.count())) return pw::Status::OutOfRange();
+    if (has_tx_end_) {
+        const auto since = std::chrono::duration_cast<std::chrono::microseconds>(LoraDutyCycle::Clock::now() - last_tx_end_);
+        const auto wait  = pause_remaining_us(region, since.count());
+        // At most min_pause_ms (50 ms for JP), short enough to block the UI thread.
+        if (wait > 0) std::this_thread::sleep_for(std::chrono::microseconds{wait});
+    }
+    if (region.regulation.carrier_sense_us > 0 && !channel_clear(region)) return pw::Status::Aborted();
+    if (region.duty_permille < 1000 && !duty_cycle_.reserve(LoraDutyCycle::Clock::now(), airtime, region.duty_permille)) {
+        return pw::Status::ResourceExhausted();
+    }
+    return pw::OkStatus();
+}
+
+// Listen before talk. The SX1262 has no energy-detect LBT, so sample the
+// instantaneous RSSI in continuous RX for the whole window; any sample at or
+// above the threshold marks the channel busy. The final sample is taken after
+// the window has elapsed so the sensed span is never shorter than required.
+// CAD is not used: it only detects LoRa preambles, not arbitrary carriers.
+bool cap_lora::CapLoRa1262::channel_clear(const RadioRegion& region)
+{
+    if (tx_mode_ && sx1262_->startReceive() != RADIOLIB_ERR_NONE) return false;
+    tx_mode_ = false;
+    const auto window = std::chrono::microseconds{region.regulation.carrier_sense_us};
+    const auto start  = LoraDutyCycle::Clock::now();
+    for (;;) {
+        const bool elapsed = LoraDutyCycle::Clock::now() - start >= window;
+        if (!carrier_sense_clear(region, sx1262_->getRSSI(false))) return false;
+        if (elapsed) return true;
+    }
 }
 
 bool cap_lora::CapLoRa1262::send(const std::string& payload)
@@ -415,6 +456,7 @@ void cap_lora::CapLoRa1262::get_info(LoraInfo* info, bool drain_events) const
         info->frequency_mhz    = region.frequency_mhz();
         info->bandwidth_khz    = region.bandwidth_khz();
         info->output_power_dbm = static_cast<int8_t>(region.tx_power_dbm());
+        info->spreading_factor = static_cast<uint8_t>(region.spreading_factor());
     }
     info->tx_mode = tx_mode_ ? 1 : 0;
     info->tx_in_progress = tx_in_progress_ ? 1 : 0;
