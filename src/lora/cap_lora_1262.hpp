@@ -43,7 +43,7 @@ void shutdown();
 
 namespace cap_lora {
 inline constexpr std::size_t MAX_TEXT_PAYLOAD = 127;
-inline constexpr uint8_t SPREADING_FACTOR     = 12;
+inline constexpr uint8_t SPREADING_FACTOR     = kChatSpreadingFactor;  // Default; regions may override.
 inline constexpr uint8_t CODING_RATE          = 5;
 inline constexpr uint8_t SYNC_WORD            = 0x34;
 inline constexpr uint16_t PREAMBLE_SYMBOLS    = 20;
@@ -153,6 +153,9 @@ private:
     std::shared_ptr<SX1262> sx1262_;
     RadioSettings radio_settings_;
     LoraDutyCycle duty_cycle_;
+    // End of the previous transmission, for the regulatory pause between frames.
+    LoraDutyCycle::Clock::time_point last_tx_end_{};
+    bool has_tx_end_ = false;
     bool initialized_ = false;
     std::atomic<bool> stop_requested_{false};
     bool tx_in_progress_ = false;
@@ -172,6 +175,8 @@ private:
     static void on_packet_received() noexcept { received_flag_.store(true, std::memory_order_release); }
     static void on_packet_transmitted() noexcept { transmitted_flag_.store(true, std::memory_order_release); }
     bool service_radio();
+    pw::Status prepare_regulated_tx(std::size_t payload_size);
+    bool channel_clear(const RadioRegion& region);
 };
 
 }  // namespace cap_lora
