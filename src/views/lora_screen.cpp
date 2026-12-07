@@ -669,7 +669,12 @@ void LoraScreen::send_current_text()
         refresh_lora_info(false);
         render_current_view();
     } else {
-        model_.set_send_status(result.status().IsResourceExhausted() ? "Duty limit reached. Try later." : "Send failed");
+        const auto status = result.status();
+        const char* reason = "Send failed";
+        if (status.IsResourceExhausted()) reason = "Duty limit reached. Try later.";
+        else if (status.IsAborted()) reason = "Channel busy. Try again.";
+        else if (status.IsOutOfRange()) reason = "Message too long for region";
+        model_.set_send_status(reason);
         update_send_content();
     }
 }

@@ -90,6 +90,20 @@ transmit airtime over a rolling hour while it is running. Choose the region
 for your location and follow the applicable rules for point-to-point
 operation. [Meshtastic region table](https://meshtastic.org/docs/configuration/radio/lora/#region) · [Cap specifications](https://docs.m5stack.com/en/cap/Cap_LoRa-1262)
 
+`JP` differs from the Meshtastic table so that it stays within the Cap
+LoRa-1262's Japanese technical conformity certification (922.0–923.4 MHz,
+1.5–5.0 mW) and ARIB STD-T108:
+
+- 922.2 MHz (unit channel 32), 125 kHz, SF11, 5 dBm (about 3.2 mW).
+- Carrier sense before every frame: at least 5 ms of instantaneous RSSI
+  below −80 dBm, otherwise the send fails with "Channel busy".
+- At most 4 s per transmission (a full 127-byte frame is about 2.9 s at
+  SF11) and at least 50 ms pause after each transmission.
+- At most 360 s of transmit time per rolling hour (10% duty).
+
+JP devices running an earlier version (921.75 MHz, SF12) cannot talk to
+this version.
+
 Key controls:
 
 - `Z`/`C` or Left/Right: switch between Messages and Info

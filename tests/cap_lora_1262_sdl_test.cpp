@@ -1,6 +1,7 @@
 #include "lora/cap_lora_1262.hpp"
 #include "test_support.hpp"
 
+#include <chrono>
 #include <cstring>
 #include <string>
 
@@ -63,8 +64,13 @@ int main()
 
     CHECK(radio.initialize(cap_lora::radio_settings_for_code("JP")));
     radio.get_info(&info, false);
-    CHECK(info.frequency_mhz == 921.75f && info.output_power_dbm == 13);
-    CHECK(radio.exec_send("unlimited region"));
+    // Cap LoRa-1262 Japanese certification: 922.2 MHz (ch32), 5 dBm, SF11, 10% duty.
+    CHECK(info.frequency_mhz == 922.2f && info.output_power_dbm == 5 && info.spreading_factor == 11);
+    CHECK(radio.msg_send(maximum).ok());
+    // The second frame waits out the 50 ms pause instead of failing.
+    const auto before = std::chrono::steady_clock::now();
+    CHECK(radio.msg_send("after pause").ok());
+    CHECK(std::chrono::steady_clock::now() - before >= std::chrono::milliseconds{50});
     radio.shutdown();
     return 0;
 }
