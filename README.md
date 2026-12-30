@@ -116,14 +116,15 @@ Key controls:
 The SDL build displays the complete LoRa UI and uses a simulated backend for
 initialization, send, and receive/echo testing. It does not access SPI, GPIO,
 or I2C; real hardware initialization is performed only by a device build on a
-CardputerZero with the Cap attached.
+CardputerZero or CardputerQ with the Cap attached.
 
 ## Hardware
 
 The device build initializes the Cap's SX1262 over SPI and controls reset,
-busy, IRQ, and power through the CardputerZero GPIO/I2C interfaces. The
-backend accepts these optional environment-variable overrides (the defaults
-match the CardputerZero Cap wiring):
+busy, IRQ, and power through the CardputerZero GPIO/I2C interfaces (or the
+CardputerQ M5IO-HUB bridge, see below). The backend accepts these optional
+environment-variable overrides (the defaults match the CardputerZero Cap
+wiring):
 
 | Variable | Purpose |
 | --- | --- |
@@ -135,11 +136,103 @@ match the CardputerZero Cap wiring):
 
 The Debian package launches the app as the APPLaunch user. That user must be a
 member of the `video`, `input`, `gpio`, `spi`, and `i2c` groups, as configured
-by the CardputerZero image. A package udev rule grants the `gpio` group write
-access only to `ext_5v_out/brightness`; the UI and radio protocol code do not
-run as root.
+by the CardputerZero image. The package udev rule grants the `gpio` group
+write access to `ext_5v_out/brightness`; on CardputerQ the BSP udev rule
+(`modules/CardputerQ/99-cardputerq-spidev.rules`) grants access to
+`/dev/spidev2.0`. The UI and radio protocol code do not run as root.
 
 Radio initialization errors and SPI/GPIO diagnostics are shown in the app.
+
+## CardputerQ support
+
+The device backend auto-selects a board profile from the kernel devicetree
+`compatible` property (`/sys/firmware/devicetree/base/compatible`), using the
+same first-entry rule as the CardputerQ launcher: `arduino,imola` selects the
+CardputerQ wiring and `raspberrypi,0-compute-module` the original
+CardputerZero wiring. When the property is missing or unrecognised the
+backend falls back to probing the CardputerQ-only devices (`/dev/spidev2.0`
+and `/dev/gpiochip2`), and `CAP_LORA_BOARD=cardputerq` or
+`CAP_LORA_BOARD=cardputerzero` forces the choice. On CardputerQ the Cap
+LoRa-1262 sits on the top HAT/CAP_EXT connector:
+
+| Signal | CardputerQ resource |
+| --- | --- |
+| SPI | `/dev/spidev2.0` (M5IO-HUB FUNC=3 bridge, Mode 0, 1 MHz) |
+| RST | `/dev/gpiochip2` line 0 |
+| IRQ | `/dev/gpiochip2` line 1 |
+| BUSY | `/dev/gpiochip2` line 2 (not polled; fixed settle delay) |
+| HAT_EN / 5V | `/sys/class/leds/ext_5v_out/brightness` (gpiochip2 line 13) |
+| I2C / PI4IO | not used; initialization degrades without it |
+
+Notes:
+
+- The M5IO-HUB SPI bridge returns a non-SX1262 value in the SX1262 status byte
+  slot (MISO byte 1). The backend normalizes only that slot before RadioLib
+  inspects it; the MISO data layout is otherwise unchanged (no byte shift).
+- The Cap self-reports `SX1261 V2D 2D02`; the CardputerQ profile caps TX power
+  at 14 dBm (`min(region preset power, 14)`). The Info page still shows the
+  region table value (22 dBm for EU_868); the init log reports the actual
+  14 dBm.
+- `/dev/spidev2.0` is root-only by default. The app still runs as the `arduino`
+  APPLaunch user; the CardputerQ BSP udev rule
+  (`modules/CardputerQ/99-cardputerq-spidev.rules` in the
+  `m5stack-linux-dtoverlays` BSP, installed to `/etc/udev/rules.d/` by
+  `make install-rules`) grants the `gpio` group access to the node. The app
+  package ships no spidev rule (its `70-cap-lora-1262.rules` keeps only the
+  upstream `ext_5v_out` line). No sudo rule is needed.
+- Configuration remains `~/.config/Cap-LoRa-1262/radio` (`skip-notice-v2` plus
+  `region=EU_868`) and `nickname`. Select a region on first launch; both ends
+  must use the same region (frequency, bandwidth, spreading factor, sync word).
+- Init/RX/TX diagnostics are logged as `[cap_lora] SX1262 init ok ...`,
+  `[cap_lora] RX ...` and `[cap_lora] TX ...`. An SX1262 RX TIMEOUT interrupt
+  re-arms continuous reception automatically.
+
+Build and test the device variant on the host (aarch64 cross toolchain):
+
+```bash
+cmake -S . -B build/cross -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64-linux-gnu.cmake \
+  -DCAP_LORA_USE_SDL=OFF -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build/cross -j8
+# host-side tests for the device configuration (separate output directory):
+cmake -S . -B build/device-tests -DCAP_LORA_USE_SDL=OFF -DBUILD_TESTING=ON \
+  -DCAP_LORA_OUTPUT_DIR=$PWD/dist/host-tests
+cmake --build build/device-tests -j8
+ctest --test-dir build/device-tests --output-on-failure
+```
+
+`build/cross/cap_lora_hw_probe` is a standalone radio bring-up probe. On
+CardputerQ:
+
+```bash
+adb push build/cross/cap_lora_hw_probe /tmp/
+adb shell 'echo arduino | sudo -S -p "" /tmp/cap_lora_hw_probe \
+  --region EU_868 --seconds 12 --send hello'
+```
+
+It prints the detected version, effective RF parameters, and any RX/TX frames.
+This path was verified against an M5Stack Unit C6L chat peer at 869.525 MHz /
+SF12 / BW125 / CR4/5 / sync 0x34 / preamble 20 / TX 22 dBm (EU_868 region): the
+CardputerQ app message (`hellocpq`) was received and acknowledged by the C6L,
+and C6L beacons/ACKs appeared in the app's Messages page (-7 to -9 dBm RSSI,
+4.5 to 7.5 dB SNR). The Unit C6L transmits a beacon for about 1.7 s every 8 s;
+messages sent during that window are lost, so retry collided frames.
+
+End-to-end verification (2026-12-30, PASS): test project and evidence are in
+`/home/nihao/w2T/arduino/cpq-lora-e2e/` — baseline (`results/baseline/`),
+runs `results/runs/run-20261230-171542/` (latest, compatible-based detection)
+and `results/runs/e2e-20261230-170217/` (summary, merged timeline, screenshots,
+journal and C6L serial logs), and build/test/diff review
+(`results/verification/`). The installed binary
+`f9ed3bf5e024f4ad0ad3b1fd3eb9a3ce` matches the aarch64 Release build in
+`dist/device/`; SDL tests 8/8 and device-backend host tests 9/9 pass. The
+CardputerQ BSP owns the spidev permission rule:
+`modules/CardputerQ/99-cardputerq-spidev.rules` in the
+`m5stack-linux-dtoverlays` BSP (installed to `/etc/udev/rules.d/` by
+`make install-rules`), so new CardputerQ images grant `/dev/spidev2.0` to
+group `gpio`; the app package no longer ships a spidev rule (its
+`70-cap-lora-1262.rules` keeps only the upstream `ext_5v_out` LED line). After
+changing rules, reload and trigger:
+`udevadm control --reload-rules && udevadm trigger --action=add --sysname-match=spidev2.0`.
 
 ## Package
 

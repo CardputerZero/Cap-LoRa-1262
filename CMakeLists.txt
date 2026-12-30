@@ -343,6 +343,11 @@ if(BUILD_TESTING)
     target_link_libraries(cap_lora_gpio_policy_tests PRIVATE cap_lora_pigweed_headers)
     add_test(NAME cap_lora_gpio_policy COMMAND cap_lora_gpio_policy_tests)
 
+    add_executable(cap_lora_board_profile_tests tests/lora_board_profile_test.cpp)
+    target_include_directories(cap_lora_board_profile_tests PRIVATE "${CAP_LORA_SRC_DIR}")
+    target_link_libraries(cap_lora_board_profile_tests PRIVATE cap_lora_pigweed_headers)
+    add_test(NAME cap_lora_board_profile COMMAND cap_lora_board_profile_tests)
+
     if(NOT CAP_LORA_USE_SDL)
         add_executable(cap_lora_pigweed_linux_tests tests/pigweed_linux_test.cpp)
         target_include_directories(cap_lora_pigweed_linux_tests PRIVATE
@@ -379,8 +384,24 @@ if(BUILD_TESTING)
             "${CAP_LORA_ROOT}/tests" "${CAP_LORA_SRC_DIR}")
         target_compile_definitions(cap_lora_device_discovery_tests PRIVATE CAP_LORA_USE_SDL=0)
         target_link_libraries(cap_lora_device_discovery_tests PRIVATE cap_lora_radiolib cap_lora_pigweed
-            cap_lora_pigweed_headers Threads::Threads)
+            cap_lora_pigweed_headers spdlog::spdlog Threads::Threads)
         add_test(NAME cap_lora_device_discovery COMMAND cap_lora_device_discovery_tests)
+
+        # Hardware bring-up probe (not a CTest): talks to the real Cap on the
+        # target board. Push it to the device and run as root or with udev rules.
+        add_executable(cap_lora_hw_probe
+            tests/cap_lora_hw_probe.cpp
+            src/lora/cap_lora_1262.cpp
+            src/driver/PI4IO/pi4ioe5v6408_driver.cpp)
+        target_include_directories(cap_lora_hw_probe PRIVATE
+            "${CAP_LORA_ROOT}/tests" "${CAP_LORA_SRC_DIR}")
+        target_compile_definitions(cap_lora_hw_probe PRIVATE CAP_LORA_USE_SDL=0)
+        target_link_libraries(cap_lora_hw_probe PRIVATE cap_lora_radiolib cap_lora_pigweed
+            cap_lora_pigweed_headers spdlog::spdlog Threads::Threads)
+        set_target_properties(cap_lora_hw_probe PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(cap_lora_hw_probe PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
 
     endif()
 

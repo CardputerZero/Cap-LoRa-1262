@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "lora/lora_radio_settings.hpp"
 #include "lora/lora_duty_cycle.hpp"
@@ -40,6 +41,131 @@ void shutdown();
 namespace cp0_lora_pi4io_controller {
 void shutdown();
 }
+
+// Board profiles for the Cap LoRa-1262 backend.
+//
+// CardputerZero wires the Cap on gpiochip0 (RST/BUSY/IRQ = 26/22/23), exposes
+// /dev/spidev0.x and the PI4IO expander on /dev/i2c-1. CardputerQ routes the
+// same signals through the M5IO-HUB: HAT_EN is the ext_5v_out LED, the Cap
+// sits on /dev/spidev2.0 (a bridged virtual controller) and RST/IRQ/BUSY are
+// gpiochip2 lines 0/1/2. Keeping the mapping as constexpr policy makes the
+// choice unit-testable without touching /dev.
+namespace cp0_lora_board_profile {
+
+// Devicetree `compatible` property exposed by the kernel for the running
+// board; the first entry identifies the product. These are the same strings
+// the CardputerQ launcher uses (board_info_model.cpp): CardputerZero's first
+// compatible is "raspberrypi,0-compute-module", CardputerQ's is
+// "arduino,imola". CAP_LORA_BOARD_COMPATIBLE overrides the file for tests.
+inline constexpr char kCompatiblePath[]          = "/sys/firmware/devicetree/base/compatible";
+inline constexpr char kCompatibleEnv[]           = "CAP_LORA_BOARD_COMPATIBLE";
+inline constexpr char kCardputerZeroCompatible[] = "raspberrypi,0-compute-module";
+inline constexpr char kCardputerQCompatible[]    = "arduino,imola";
+
+enum class Board {
+    UNKNOWN,
+    CARDPUTER_ZERO,
+    CARDPUTER_Q,
+};
+
+struct Profile {
+    Board board           = Board::CARDPUTER_ZERO;
+    const char* gpio_chip = "/dev/gpiochip0";
+    // When non-null the SPI probe uses only this device instead of the
+    // CardputerZero candidate list.
+    const char* spi_device = nullptr;
+    int rst_offset         = 26;
+    int busy_offset        = 22;
+    int irq_offset         = 23;
+    // The M5IO-HUB SPI bridge answers 0xAA in the SX1262 status byte slot.
+    bool m5io_spi_bridge = false;
+    // CardputerZero needs the PI4IO expander on I2C; CardputerQ does not.
+    bool uses_pi4io_i2c = true;
+    int max_tx_power_dbm = 22;
+};
+
+constexpr Profile profile_for(Board board)
+{
+    if (board == Board::CARDPUTER_Q) {
+        Profile profile;
+        profile.board           = Board::CARDPUTER_Q;
+        profile.gpio_chip       = "/dev/gpiochip2";
+        profile.spi_device      = "/dev/spidev2.0";
+        profile.rst_offset      = 0;
+        profile.busy_offset     = 2;
+        profile.irq_offset      = 1;
+        profile.m5io_spi_bridge = true;
+        profile.uses_pi4io_i2c  = false;
+        // The Cap self-reports SX1261 V2D 2D02 (SX1261 PA is rated to 15 dBm);
+        // 14 dBm is the value proven against Unit C6L on this module.
+        profile.max_tx_power_dbm = 14;
+        return profile;
+    }
+    return Profile{};
+}
+
+// The kernel exposes `compatible` as a NUL-separated list. Split it the same
+// way the launcher does (NUL/newline/CR), sanitize control characters and trim
+// whitespace, and return the first non-empty entry. Empty when unavailable.
+inline std::string first_compatible_entry(std::string_view raw)
+{
+    const auto is_separator = [](char ch) { return ch == '\0' || ch == '\n' || ch == '\r'; };
+    const auto is_control   = [](unsigned char byte) { return byte < 0x20 || byte == 0x7f; };
+    const auto is_space     = [](unsigned char byte) {
+        return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == '\v' || byte == '\f';
+    };
+    std::size_t begin = 0;
+    while (begin < raw.size()) {
+        std::size_t end = begin;
+        while (end < raw.size() && !is_separator(raw[end])) ++end;
+        std::string segment;
+        segment.reserve(end - begin);
+        for (std::size_t i = begin; i < end; ++i) {
+            const unsigned char byte = static_cast<unsigned char>(raw[i]);
+            segment.push_back(is_control(byte) ? ' ' : raw[i]);
+        }
+        std::size_t first = 0;
+        std::size_t last  = segment.size();
+        while (first < last && is_space(static_cast<unsigned char>(segment[first]))) ++first;
+        while (last > first && is_space(static_cast<unsigned char>(segment[last - 1]))) --last;
+        if (last > first) return segment.substr(first, last - first);
+        if (end >= raw.size()) break;
+        begin = end + 1;
+    }
+    return {};
+}
+
+inline Board compatible_board(std::string_view first_compatible)
+{
+    if (first_compatible == kCardputerQCompatible) return Board::CARDPUTER_Q;
+    if (first_compatible == kCardputerZeroCompatible) return Board::CARDPUTER_ZERO;
+    return Board::UNKNOWN;
+}
+
+// CAP_LORA_BOARD may force "cardputerq" or "cardputerzero"; anything else
+// falls back to the devicetree `compatible` list (same first-entry rule as
+// the launcher). Only when the property is missing or unrecognised (host
+// tests, containers) do we probe the CardputerQ-only devices; both
+// /dev/spidev2.0 and /dev/gpiochip2 must exist, so a partially matching host
+// keeps the historical CardputerZero wiring.
+inline Board resolve_board(const char* override_value, std::string_view first_compatible, bool spidev2_present,
+                           bool gpiochip2_present)
+{
+    if (override_value != nullptr) {
+        const std::string_view value(override_value);
+        if (value == "cardputerq" || value == "q" || value == "CARDPUTERQ") return Board::CARDPUTER_Q;
+        if (value == "cardputerzero" || value == "zero" || value == "CARDPUTERZERO") return Board::CARDPUTER_ZERO;
+    }
+    const Board from_compatible = compatible_board(first_compatible);
+    if (from_compatible != Board::UNKNOWN) return from_compatible;
+    return (spidev2_present && gpiochip2_present) ? Board::CARDPUTER_Q : Board::CARDPUTER_ZERO;
+}
+
+// Reads the devicetree compatible property (or CAP_LORA_BOARD_COMPATIBLE),
+// then /dev and CAP_LORA_BOARD; implemented in the device translation unit.
+Profile detect_board_profile();
+
+}  // namespace cp0_lora_board_profile
 
 namespace cap_lora {
 inline constexpr std::size_t MAX_TEXT_PAYLOAD = 127;
@@ -151,6 +277,9 @@ private:
     std::shared_ptr<MyRadioHal> RadioHal_;
     std::shared_ptr<Module> MyModule_;
     std::shared_ptr<SX1262> sx1262_;
+    cp0_lora_board_profile::Profile profile_{};
+    bool hardware_ready_    = false;
+    std::string chip_version_;
     RadioSettings radio_settings_;
     LoraDutyCycle duty_cycle_;
     // End of the previous transmission, for the regulatory pause between frames.
@@ -227,6 +356,10 @@ size_t collect_spi_candidates(char out[][64], size_t max_count, const char* pref
 
 namespace cp0_lora_backend {
 enum class GpioIrqFdType { NONE, CDEV_EVENT, SYSFS_VALUE };
+// Default chip used when a GPIO helper is called without an explicit
+// LORA_*_CHIP override. CardputerZero keeps /dev/gpiochip0; CardputerQ maps
+// the Cap signals to /dev/gpiochip2.
+void set_default_gpio_chip(const char* path);
 int gpio_init_output(int gpio, int value);
 int gpio_get_value(int gpio);
 int gpio_init_output_any(const char* chip_env_name, const char* offset_env_name, int gpio, int value,
@@ -257,5 +390,6 @@ bool scan_and_initialize();
 void request_stop() noexcept;
 void clear_stop() noexcept;
 void shutdown();
+void set_status(const char* text);
 const char* status();
 }  // namespace cp0_lora_pi4io_controller

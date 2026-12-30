@@ -3,35 +3,57 @@
 #include "cap_lora_1262.hpp"
 
 #include <array>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <fcntl.h>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <thread>
 #include <unistd.h>
+
+#include <spdlog/spdlog.h>
 
 #include "pw_digital_io/polarity.h"
 #include "pw_digital_io_linux/digital_io.h"
 
+namespace {
+// M5IO-HUB SPI bridge: settle time after each CS transaction. The bridge MCU
+// completes the transaction before returning MISO, but the SX1262 keeps
+// executing commands for a short time and the BUSY line is only reachable
+// through a slow command-style GPIO, so a fixed settle (as in the 12-04
+// verified Python reference drive) replaces BUSY polling.
+constexpr useconds_t kSpiBridgeSettleUs = 3000;
+// The Cap needs a wider reset low pulse than RadioLib's default 1 ms; hold
+// RST low for this long in addition to reset()'s own delay(1).
+constexpr useconds_t kResetLowHoldUs = 10000;
+// HAT_EN powers the Cap's 3V3 rail and level shifters; SPI reads all zeros
+// until the rail has settled.
+constexpr useconds_t kHatPowerSettleUs = 300000;
+
+std::string printable_payload(const uint8_t* data, size_t length)
+{
+    std::string text;
+    text.reserve(length);
+    for (size_t i = 0; i < length; ++i) {
+        const uint8_t byte = data[i];
+        text.push_back(byte >= 0x20 && byte <= 0x7e ? static_cast<char>(byte) : '.');
+    }
+    return text;
+}
+}  // namespace
+
 class MyRadioHal final : public RadioLibHal {
-    public:
-    enum class PinNum : int {
-    //   \param hal A Hardware abstraction layer instance. An ArduinoHal instance for example.
-    //   \param cs Pin to be used as chip select.
-    //   \param irq Pin to be used as interrupt/GPIO.
-    //   \param rst Pin to be used as hardware reset for the module.
-    //   \param gpio Pin to be used as additional interrupt/GPIO.
-        CS = 0,
-        IRQ = 23,
-        RST = 26,
-        GPIO = 22,
-    };
 private:
+    using Profile = cp0_lora_board_profile::Profile;
     std::shared_ptr<pw::spi::LinuxInitiator> spi_initiator_;
     std::shared_ptr<pw::digital_io::LinuxDigitalIoChip> gpio_chip_;
     const std::atomic<bool>* stop_requested_ = nullptr;
     std::atomic<RadioLibTime_t> cancellation_clock_ms_{0};
+    Profile profile_{};
     int reset_fd_ = -1;
     int busy_fd_ = -1;
     int irq_fd_ = -1;
@@ -44,7 +66,8 @@ private:
 public:
     MyRadioHal(const std::shared_ptr<pw::spi::LinuxInitiator>& spi_initiator,
                const std::shared_ptr<pw::digital_io::LinuxDigitalIoChip>& gpio_chip,
-               const std::atomic<bool>& stop_requested)
+               const std::atomic<bool>& stop_requested,
+               const Profile& profile)
         : RadioLibHal(
               /* input */ 0,
               /* output */ 1,
@@ -54,7 +77,8 @@ public:
               /* falling */ 2),
           spi_initiator_(spi_initiator),
           gpio_chip_(gpio_chip),
-          stop_requested_(&stop_requested)
+          stop_requested_(&stop_requested),
+          profile_(profile)
     {
     }
     bool probe()
@@ -67,31 +91,43 @@ public:
     void pinMode(uint32_t pin, uint32_t mode) override
     {
         if (pin == RADIOLIB_NC) return;
+        const int offset = static_cast<int>(pin);
+        const bool is_rst  = offset == profile_.rst_offset;
+        const bool is_busy = offset == profile_.busy_offset;
+        const bool is_irq  = offset == profile_.irq_offset;
         if (mode == GpioModeOutput) {
-            (void)cp0_lora_backend::gpio_init_output_any(nullptr, nullptr, static_cast<int>(pin), 1,
-                                                         pin == static_cast<uint32_t>(PinNum::RST) ? &reset_fd_ : nullptr,
-                                                         "RadioLib output");
+            (void)cp0_lora_backend::gpio_init_output_any(is_rst ? "LORA_RST_CHIP" : nullptr,
+                                                         is_rst ? "LORA_RST_OFFSET" : nullptr, offset, 1,
+                                                         is_rst ? &reset_fd_ : nullptr, "RadioLib output");
             return;
         }
-        int* line_fd = pin == static_cast<uint32_t>(PinNum::GPIO) ? &busy_fd_
-                       : pin == static_cast<uint32_t>(PinNum::IRQ) ? &irq_fd_
-                                                                  : nullptr;
-        (void)cp0_lora_backend::gpio_init_input_any(nullptr, nullptr, static_cast<int>(pin), line_fd,
-                                                    "RadioLib input");
+        int* line_fd = is_busy ? &busy_fd_ : is_irq ? &irq_fd_ : nullptr;
+        const char* chip_env = is_busy ? "LORA_BUSY_CHIP" : is_irq ? "LORA_IRQ_CHIP" : nullptr;
+        const char* offset_env = is_busy ? "LORA_BUSY_OFFSET" : is_irq ? "LORA_IRQ_OFFSET" : nullptr;
+        (void)cp0_lora_backend::gpio_init_input_any(chip_env, offset_env, offset, line_fd, "RadioLib input");
     }
     void digitalWrite(uint32_t pin, uint32_t value) override
     {
         if (pin == RADIOLIB_NC) return;
-        const int line_fd = pin == static_cast<uint32_t>(PinNum::RST) ? reset_fd_ : -1;
+        const bool is_rst = static_cast<int>(pin) == profile_.rst_offset;
+        const int line_fd = is_rst ? reset_fd_ : -1;
         (void)cp0_lora_backend::gpio_set_value_any(static_cast<int>(pin), line_fd, value ? 1 : 0);
+        if (profile_.m5io_spi_bridge && is_rst && value == 0) ::usleep(kResetLowHoldUs);
     }
     uint32_t digitalRead(uint32_t pin) override
     {
         if (stopRequested()) return 0;
         if (pin == RADIOLIB_NC) return 0;
-        const int line_fd = pin == static_cast<uint32_t>(PinNum::GPIO) ? busy_fd_
-                            : pin == static_cast<uint32_t>(PinNum::IRQ) ? irq_fd_
-                                                                       : -1;
+        const int offset = static_cast<int>(pin);
+        // On CardputerQ the BUSY and IRQ lines live behind the M5IO-HUB
+        // command-style GPIO: every read is a round trip of several
+        // milliseconds, and the verified reference link never polled BUSY.
+        // Report "not busy" here and rely on the SPI settle delay plus IRQ
+        // status register polling instead.
+        if (profile_.m5io_spi_bridge && offset == profile_.busy_offset) return 0;
+        const int line_fd = offset == profile_.busy_offset ? busy_fd_
+                            : offset == profile_.irq_offset ? irq_fd_
+                                                            : -1;
         return cp0_lora_backend::gpio_get_value_any(static_cast<int>(pin), line_fd) > 0 ? 1U : 0U;
     }
 
@@ -155,6 +191,41 @@ public:
         const pw::ConstByteSpan output_bytes(reinterpret_cast<const std::byte*>(output), len);
         const pw::ByteSpan input_bytes(reinterpret_cast<std::byte*>(input), len);
         if (!spi_initiator_->WriteRead(output_bytes, input_bytes).ok() && rx) std::memset(rx, 0, len);
+        if (profile_.m5io_spi_bridge) {
+            if (spdlog::should_log(spdlog::level::debug)) {
+                std::string tx_hex;
+                for (size_t i = 0; i < len && i < 8; ++i) {
+                    char byte[4] = {};
+                    std::snprintf(byte, sizeof(byte), "%02X ", static_cast<unsigned>(output[i]));
+                    tx_hex += byte;
+                }
+                spdlog::debug("[cap_lora] spi len={} tx={} rx0={:02X} rx1={:02X} rx2={:02X} rx3={:02X}", len, tx_hex,
+                              static_cast<unsigned>(rx ? rx[0] : 0), static_cast<unsigned>(rx && len > 1 ? rx[1] : 0),
+                              static_cast<unsigned>(rx && len > 2 ? rx[2] : 0),
+                              static_cast<unsigned>(rx && len > 3 ? rx[3] : 0));
+            }
+            // The M5IO-HUB bridge mangles the SX1262 status byte that RadioLib
+            // reads at byte 1 of every transfer (statusPos=1): it answers
+            // 0xAA for plain writes/reads and sets the command-status bits on
+            // the real status (e.g. 0x22 becomes 0x2A), both of which decode
+            // to CMD_FAILED/CHIP_NOT_FOUND in RadioLib's SPIparseStatus and
+            // would reject every command. The bridge does not delay data:
+            // response data starts at the byte RadioLib expects (cmdLen + 1,
+            // verified on device: register 0x0320 returns "SX1261 V2D 2D02"
+            // at bytes 4..19), so only the status byte is normalised and no
+            // byte shift is applied. Commands with parameters are checked
+            // through the returned data and IRQ status instead.
+            if (rx && len >= 2) {
+                const uint8_t status = rx[1];
+                const bool unreadable = status == 0x00 || status == 0xFF || (status & 0x0E) == 0x06 ||
+                                        (status & 0x0E) == 0x08 || (status & 0x0E) == 0x0A;
+                if (unreadable) {
+                    spdlog::debug("[cap_lora] bridge status 0x{:02X} normalised to 0x22", static_cast<unsigned>(status));
+                    rx[1] = 0x22;
+                }
+            }
+            ::usleep(kSpiBridgeSettleUs);
+        }
     }
     void spiEndTransaction() override
     {
@@ -164,16 +235,85 @@ public:
     }
 };
 
+namespace {
+// Reads the SX126x version string with the same transaction layout RadioLib
+// uses (cmdLen=3, data at byte 4) so the device probe and RadioLib's own
+// findChip() agree. Useful in logs to tell which Cap silicon answered.
+std::string sx126x_version_string(pw::spi::LinuxInitiator& spi)
+{
+    std::array<uint8_t, 20> tx{};
+    tx[0] = 0x1D;  // ReadRegister
+    tx[1] = 0x03;
+    tx[2] = 0x20;  // RADIOLIB_SX126X_REG_VERSION_STRING
+    std::array<uint8_t, 20> rx{};
+    const pw::ConstByteSpan output(reinterpret_cast<const std::byte*>(tx.data()), tx.size());
+    const pw::ByteSpan input(reinterpret_cast<std::byte*>(rx.data()), rx.size());
+    if (!spi.WriteRead(output, input).ok()) return {};
+    std::string text(reinterpret_cast<const char*>(rx.data() + 4), 16);
+    const auto nul = text.find('\0');
+    if (nul != std::string::npos) text.resize(nul);
+    for (char& character : text) {
+        if (static_cast<unsigned char>(character) < 0x20 || static_cast<unsigned char>(character) > 0x7e)
+            character = '.';
+    }
+    return text;
+}
+}  // namespace
+
+namespace cp0_lora_board_profile {
+Profile detect_board_profile()
+{
+    // Read the kernel devicetree compatible list exactly like the launcher:
+    // first entry "arduino,imola" is CardputerQ,
+    // "raspberrypi,0-compute-module" is CardputerZero.
+    std::string first_compatible;
+    const char* compatible_override = std::getenv(kCompatibleEnv);
+    if (compatible_override != nullptr && compatible_override[0] != '\0') {
+        first_compatible = first_compatible_entry(compatible_override);
+    } else {
+        std::ifstream file(kCompatiblePath, std::ios::binary);
+        if (file) {
+            std::ostringstream contents;
+            contents << file.rdbuf();
+            if (!file.bad() && !contents.bad()) first_compatible = first_compatible_entry(contents.str());
+        }
+    }
+    const bool spidev2_present   = ::access("/dev/spidev2.0", F_OK) == 0;
+    const bool gpiochip2_present = ::access("/dev/gpiochip2", F_OK) == 0;
+    const Board board =
+        resolve_board(std::getenv("CAP_LORA_BOARD"), first_compatible, spidev2_present, gpiochip2_present);
+    spdlog::info("[cap_lora] board profile: {} (compatible='{}')",
+                 board == Board::CARDPUTER_Q ? "cardputerq" : "cardputerzero", first_compatible);
+    return profile_for(board);
+}
+}  // namespace cp0_lora_board_profile
+
 bool cap_lora::CapLoRa1262::InitHard()
 {
+    profile_ = cp0_lora_board_profile::detect_board_profile();
+    cp0_lora_backend::set_default_gpio_chip(profile_.gpio_chip);
     if (!cp0_lora_ext_power_controller::enable()) return false;
-    if (!cp0_lora_hat_power_controller::enable(5) || !cp0_lora_pi4io_controller::scan_and_initialize()) {
+    if (!cp0_lora_hat_power_controller::enable(5)) {
         shutdown();
         return false;
     }
+    if (profile_.uses_pi4io_i2c) {
+        if (!cp0_lora_pi4io_controller::scan_and_initialize()) {
+            shutdown();
+            return false;
+        }
+    } else {
+        // CardputerQ: HAT_EN is the ext_5v_out LED and the Cap's PI4IO expander
+        // is neither wired to the accessible bus nor needed for SPI/GPIO.
+        cp0_lora_pi4io_controller::set_status("not used");
+    }
+    if (profile_.board == cp0_lora_board_profile::Board::CARDPUTER_Q) ::usleep(kHatPowerSettleUs);
     char candidates[8][64] = {};
-    const size_t candidate_count = cp0_lora_device_discovery::collect_spi_candidates(
-        candidates, 8, std::getenv("LORA_SPI_DEV"));
+    const char* preferred = std::getenv("LORA_SPI_DEV");
+    if ((preferred == nullptr || preferred[0] == '\0') && profile_.spi_device != nullptr) {
+        preferred = profile_.spi_device;
+    }
+    const size_t candidate_count = cp0_lora_device_discovery::collect_spi_candidates(candidates, 8, preferred);
     int spi_fd = -1;
     for (size_t i = 0; i < candidate_count; ++i) {
         spi_fd = ::open(candidates[i], O_RDWR | O_CLOEXEC);
@@ -194,19 +334,22 @@ bool cap_lora::CapLoRa1262::InitHard()
         return false;
     }
 
-    auto gpio = pw::digital_io::LinuxDigitalIoChip::Open("/dev/gpiochip0");
+    auto gpio = pw::digital_io::LinuxDigitalIoChip::Open(profile_.gpio_chip);
     if (!gpio.ok()) {
         shutdown();
         return false;
     }
     gpio_chip_ = std::make_shared<pw::digital_io::LinuxDigitalIoChip>(std::move(*gpio));
 
+    hardware_ready_ = true;
     return true;
 }
 bool cap_lora::CapLoRa1262::InitModule()
 {
-    RadioHal_ = std::make_shared<MyRadioHal>(spi_initiator_, gpio_chip_, stop_requested_);
-    MyModule_ = std::make_shared<Module>(RadioHal_.get(), RADIOLIB_NC, 23, 26, 22);
+    RadioHal_ = std::make_shared<MyRadioHal>(spi_initiator_, gpio_chip_, stop_requested_, profile_);
+    MyModule_ = std::make_shared<Module>(RadioHal_.get(), RADIOLIB_NC, static_cast<uint32_t>(profile_.irq_offset),
+                                         static_cast<uint32_t>(profile_.rst_offset),
+                                         static_cast<uint32_t>(profile_.busy_offset));
     MyModule_->spiConfig.timeout = 100;
     sx1262_   = std::make_shared<SX1262>(MyModule_.get());
     return true;
@@ -227,6 +370,7 @@ bool cap_lora::CapLoRa1262::service_radio()
 {
     if (!sx1262_) return false;
     const uint32_t irq_flags = sx1262_->getIrqFlags();
+    if (irq_flags != 0) spdlog::debug("[cap_lora] IRQ flags=0x{:04X}", irq_flags);
     const bool tx_done = transmitted_flag_.exchange(false, std::memory_order_acq_rel) ||
                          ((irq_flags & RADIOLIB_SX126X_IRQ_TX_DONE) != 0);
     if (tx_in_progress_ && tx_done) {
@@ -236,21 +380,50 @@ bool cap_lora::CapLoRa1262::service_radio()
         tx_in_progress_ = false;
         tx_mode_ = false;
         tx_pending_ = result == RADIOLIB_ERR_NONE;
-        if (result != RADIOLIB_ERR_NONE) return false;
+        if (result != RADIOLIB_ERR_NONE) {
+            spdlog::error("[cap_lora] TX finishTransmit failed rc={}", result);
+            return false;
+        }
         ++tx_count_;
-        return sx1262_->startReceive() == RADIOLIB_ERR_NONE;
+        spdlog::info("[cap_lora] TX done count={}", tx_count_);
+        const int16_t rx_state = sx1262_->startReceive();
+        if (rx_state != RADIOLIB_ERR_NONE) {
+            spdlog::error("[cap_lora] RX re-arm after TX failed rc={}", rx_state);
+            return false;
+        }
+        return true;
     }
     const bool rx_done = received_flag_.exchange(false, std::memory_order_acq_rel) ||
                          ((irq_flags & RADIOLIB_SX126X_IRQ_RX_DONE) != 0);
-    if (!rx_done || tx_in_progress_) return tx_pending_;
+    if (!rx_done || tx_in_progress_) {
+        // An RX timeout (or a lost arm) returns the SX1262 to standby. Without
+        // this re-arm the poll loop would keep reading the same stale TIMEOUT
+        // flag and the receiver would stay deaf until re-initialization.
+        if (!tx_in_progress_ && (irq_flags & RADIOLIB_SX126X_IRQ_TIMEOUT) != 0) {
+            spdlog::warn("[cap_lora] RX timeout; re-arming receive (irq=0x{:04X})", static_cast<unsigned>(irq_flags));
+            // startReceive() runs the full RX stage (standby, IRQ mapping,
+            // clearIrqStatus, packet params) before setRx.
+            const int16_t rx_state = sx1262_->startReceive();
+            if (rx_state != RADIOLIB_ERR_NONE) spdlog::error("[cap_lora] RX re-arm after timeout failed rc={}", rx_state);
+        }
+        return tx_pending_;
+    }
     uint8_t buffer[128] = {};
     const size_t length = sx1262_->getPacketLength();
     const size_t read_length = length < sizeof(buffer) - 1 ? length : sizeof(buffer) - 1;
-    if (sx1262_->readData(buffer, read_length) != RADIOLIB_ERR_NONE) return false;
+    const int16_t read_state = sx1262_->readData(buffer, read_length);
+    if (read_state != RADIOLIB_ERR_NONE) {
+        spdlog::warn("[cap_lora] RX readData failed rc={} len={} irq=0x{:04X}", read_state, length,
+                     static_cast<unsigned>(irq_flags));
+        (void)sx1262_->startReceive();
+        return false;
+    }
     queued_message_.assign(reinterpret_cast<const char*>(buffer), read_length);
     last_rssi_ = sx1262_->getRSSI();
     last_snr_ = sx1262_->getSNR();
     ++rx_count_;
+    spdlog::info("[cap_lora] RX len={} rssi={:.1f} snr={:.1f} data='{}'", read_length, last_rssi_, last_snr_,
+                 printable_payload(buffer, read_length));
     rx_pending_ = !queued_message_.empty();
     (void)sx1262_->startReceive();
     return true;
@@ -269,13 +442,28 @@ bool cap_lora::CapLoRa1262::initialize(RadioSettings settings)
         shutdown();
         return false;
     }
-    if (sx1262_->begin(region->frequency_mhz(), region->bandwidth_khz(),
-                       static_cast<uint8_t>(region->spreading_factor()), CODING_RATE, SYNC_WORD,
-                       static_cast<int8_t>(region->tx_power_dbm()), PREAMBLE_SYMBOLS, TCXO_VOLTAGE,
-                       false) != RADIOLIB_ERR_NONE) {
+    // The Cap self-reports SX1261 and its PA is rated to 15 dBm; 14 dBm is the
+    // value proven against Unit C6L. CardputerZero keeps the region table
+    // ceiling (kCapMaxTxDbm).
+    const int8_t tx_power = static_cast<int8_t>(std::min(region->tx_power_dbm(), profile_.max_tx_power_dbm));
+    // LDO matches the verified Python link and the Unit C6L firmware (the Cap
+    // has no DC-DC inductor); RadioLib's DCDC default would be wrong here.
+    const int16_t begin_state = sx1262_->begin(
+        region->frequency_mhz(), region->bandwidth_khz(), static_cast<uint8_t>(region->spreading_factor()), CODING_RATE,
+        SYNC_WORD, tx_power, PREAMBLE_SYMBOLS, TCXO_VOLTAGE, /*useRegulatorLDO=*/true);
+    if (spi_initiator_) chip_version_ = sx126x_version_string(*spi_initiator_);
+    if (begin_state != RADIOLIB_ERR_NONE) {
+        spdlog::error("[cap_lora] SX1262 begin failed rc={} version='{}' region={} spi='{}'", begin_state, chip_version_,
+                      std::string_view(region->code), spi_device_);
         shutdown();
         return false;
     }
+    spdlog::info(
+        "[cap_lora] SX1262 init ok version='{}' region={} freq={:.3f} bw={:.1f} sf={} cr=4/{} sync=0x{:02X} preamble={} "
+        "power={}dBm ldo=1 spi='{}'",
+        chip_version_, std::string_view(region->code), region->frequency_mhz(), region->bandwidth_khz(),
+        static_cast<unsigned>(region->spreading_factor()), CODING_RATE, static_cast<unsigned>(SYNC_WORD),
+        PREAMBLE_SYMBOLS, static_cast<int>(tx_power), spi_device_);
     if (sx1262_->setCurrentLimit(CURRENT_LIMIT_MA) != RADIOLIB_ERR_NONE ||
         sx1262_->setDio2AsRfSwitch(true) != RADIOLIB_ERR_NONE) {
         shutdown();
@@ -338,10 +526,17 @@ pw::Result<bool> cap_lora::CapLoRa1262::msg_send(const std::string& payload)
     if (!sx1262_ || tx_in_progress_) return pw::Status::FailedPrecondition();
     const auto prepared = prepare_regulated_tx(payload.size());
     if (!prepared.ok()) return prepared;
-    if (sx1262_->standby() != RADIOLIB_ERR_NONE) return pw::Status::Internal();
+    const int16_t standby_state = sx1262_->standby();
+    if (standby_state != RADIOLIB_ERR_NONE) {
+        spdlog::error("[cap_lora] TX standby failed rc={}", standby_state);
+        return pw::Status::Internal();
+    }
     received_flag_.store(false, std::memory_order_release);
     transmitted_flag_.store(false, std::memory_order_release);
-    if (sx1262_->startTransmit(reinterpret_cast<const uint8_t*>(payload.data()), payload.size()) != RADIOLIB_ERR_NONE) {
+    const int16_t start_state =
+        sx1262_->startTransmit(reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+    if (start_state != RADIOLIB_ERR_NONE) {
+        spdlog::error("[cap_lora] TX startTransmit failed rc={}", start_state);
         (void)sx1262_->startReceive();
         return pw::Status::Internal();
     }
@@ -350,6 +545,8 @@ pw::Result<bool> cap_lora::CapLoRa1262::msg_send(const std::string& payload)
     has_sent_message_ = true;
     last_tx_ = payload;
     tx_pending_ = false;
+    spdlog::info("[cap_lora] TX len={} data='{}'", payload.size(),
+                 printable_payload(reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
     return true;
 }
 
@@ -413,6 +610,8 @@ void cap_lora::CapLoRa1262::clear_stop() noexcept
 void cap_lora::CapLoRa1262::shutdown()
 {
     initialized_ = false;
+    hardware_ready_ = false;
+    chip_version_.clear();
     tx_in_progress_ = false;
     tx_mode_ = false;
     rx_pending_ = false;
@@ -447,7 +646,12 @@ void cap_lora::CapLoRa1262::get_info(LoraInfo* info, bool drain_events) const
     if (!info) return;
     *info = LoraInfo{};
     std::snprintf(info->spi_device, sizeof(info->spi_device), "%s", spi_device_.c_str());
-    std::snprintf(info->diag, sizeof(info->diag), "%s", initialized_ ? "SX1262 ready" : "SX1262 not initialized");
+    if (initialized_) {
+        const char* version = chip_version_.empty() ? "SX1262" : chip_version_.c_str();
+        std::snprintf(info->diag, sizeof(info->diag), "%s ready", version);
+    } else {
+        std::snprintf(info->diag, sizeof(info->diag), "SX1262 not initialized");
+    }
     std::snprintf(info->pi4io_status, sizeof(info->pi4io_status), "%s", cp0_lora_pi4io_controller::status());
     info->initialized = initialized_ ? 1 : 0;
     info->hw_ready = initialized_ ? 1 : 0;
@@ -455,7 +659,8 @@ void cap_lora::CapLoRa1262::get_info(LoraInfo* info, bool drain_events) const
         const auto& region = *radio_settings_.preset();
         info->frequency_mhz    = region.frequency_mhz();
         info->bandwidth_khz    = region.bandwidth_khz();
-        info->output_power_dbm = static_cast<int8_t>(region.tx_power_dbm());
+        info->output_power_dbm =
+            static_cast<int8_t>(std::min(region.tx_power_dbm(), profile_.max_tx_power_dbm));
         info->spreading_factor = static_cast<uint8_t>(region.spreading_factor());
     }
     info->tx_mode = tx_mode_ ? 1 : 0;
@@ -532,10 +737,13 @@ std::map<int, std::shared_ptr<Input>> inputs;
 std::map<int, std::shared_ptr<Output>> outputs;
 std::map<int, std::shared_ptr<Output>> output_tokens;
 int next_token = 1;
+// Overridable default so the same RadioLib adapter can address gpiochip0 on
+// CardputerZero or gpiochip2 (M5IO-HUB HAT GPIO) on CardputerQ.
+std::string default_gpio_chip = "/dev/gpiochip0";
 
 std::shared_ptr<Chip> get_chip(const char* path)
 {
-    const std::string key = path && path[0] ? path : "/dev/gpiochip0";
+    const std::string key = path && path[0] ? path : default_gpio_chip;
     const auto found      = chips.find(key);
     if (found != chips.end()) return found->second;
     auto opened = Chip::Open(key.c_str());
@@ -549,8 +757,7 @@ bool resolve_line(const char* chip_env, const char* offset_env, int gpio, std::s
 {
     const auto resolution = cp0_lora_gpio_offset_policy::resolve(offset_env ? std::getenv(offset_env) : nullptr, gpio);
     if (!resolution.valid() || chip_path == nullptr || offset == nullptr) return false;
-    *chip_path =
-        chip_env && std::getenv(chip_env) && std::getenv(chip_env)[0] ? std::getenv(chip_env) : "/dev/gpiochip0";
+    *chip_path = chip_env && std::getenv(chip_env) && std::getenv(chip_env)[0] ? std::getenv(chip_env) : default_gpio_chip;
     *offset = static_cast<uint32_t>(resolution.offset);
     return true;
 }
@@ -597,6 +804,12 @@ int ensure_input(int gpio, const char* chip_env, const char* offset_env)
 }
 }  // namespace
 
+void set_default_gpio_chip(const char* path)
+{
+    std::lock_guard<std::mutex> lock(gpio_mutex);
+    default_gpio_chip = path && path[0] ? path : "/dev/gpiochip0";
+}
+
 int gpio_init_output(int gpio, int value)
 {
     return ensure_output(gpio, nullptr, nullptr, value);
@@ -614,8 +827,8 @@ int gpio_get_value(int gpio)
 bool gpio_open_output_line(const char* chip_path, int offset, int value, int* line_fd)
 {
     if (line_fd == nullptr) return false;
-    std::string path = chip_path && chip_path[0] ? chip_path : "/dev/gpiochip0";
     std::lock_guard<std::mutex> lock(gpio_mutex);
+    std::string path = chip_path && chip_path[0] ? chip_path : default_gpio_chip;
     auto chip = get_chip(path.c_str());
     if (!chip) return false;
     auto line = chip->GetOutputLine({static_cast<uint32_t>(offset), pw::digital_io::Polarity::kActiveHigh,
@@ -929,8 +1142,15 @@ bool enable()
     std::lock_guard<std::mutex> lock(output_mutex);
     if (active) return true;
 
+    // CardputerQ only exposes one of the two 5V outputs (ext_5v_out; the
+    // grove rail is split into grove_5v_out_iic/_uart). A rail whose LED file
+    // does not exist is skipped instead of failing the whole power-up; at
+    // least one output must still be available and readable.
+    bool any_available = false;
     for (std::size_t index = 0; index < output_states.size(); ++index) {
         auto& output = output_states[index];
+        if (::access(kBrightnessPaths[index], F_OK) != 0) continue;
+        any_available = true;
         if (!read_value(kBrightnessPaths[index], &output.previous_value)) {
             SLOGI("ExtPort read failed: %s", kBrightnessPaths[index]);
             restore_locked();
@@ -944,9 +1164,15 @@ bool enable()
             return false;
         }
     }
+    if (!any_available) {
+        SLOGI("ExtPort no 5V output available");
+        restore_locked();
+        return false;
+    }
 
     for (std::size_t index = 0; index < output_states.size(); ++index) {
         int value = 0;
+        if (::access(kBrightnessPaths[index], F_OK) != 0) continue;
         if (!read_value(kBrightnessPaths[index], &value) || value <= 0) {
             SLOGI("ExtPort readback failed: %s", kBrightnessPaths[index]);
             restore_locked();
@@ -1131,6 +1357,12 @@ void shutdown()
 const char* status()
 {
     return status_text;
+}
+
+void set_status(const char* text)
+{
+    std::lock_guard<std::mutex> lock(controller_mutex);
+    snprintf(status_text, sizeof(status_text), "%s", text ? text : "");
 }
 
 }  // namespace cp0_lora_pi4io_controller
